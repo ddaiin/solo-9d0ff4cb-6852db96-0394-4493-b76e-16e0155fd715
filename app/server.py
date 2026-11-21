@@ -8,12 +8,15 @@ GET  /                         single-page UI (static/index.html)
 GET  /static/*                 UI assets
 GET  /api/health               liveness probe
 GET  /api/window/current       full snapshot of the active/last window
+GET  /api/traces               trace_ids with received spans (all windows)
+GET  /api/traces/estimate      stage catalogue for one trace (?trace_id=)
 GET  /api/windows              window history
 GET  /api/windows/<id>         one closed/active window with full details
 POST /api/windows              create a window (collect/grace/slow/quota)
 POST /api/windows/<id>/quotas  upsert per-service retention quota
 POST /api/windows/<id>/finalize close the window immediately (run decision)
 POST /api/spans                submit one span (timestamps supplied by client)
+POST /api/estimates            compare before/after speed-up for one trace
 POST /api/demo/<name>          seed a scripted demo scenario
 POST /api/simulate-restart     drop in-memory state and reload from SQLite
 POST /api/reset                wipe all data (demo convenience)
@@ -25,8 +28,10 @@ import json
 import os
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 
+from . import estimate as estimate_mod
 from . import sampler
 from .storage import Storage
 
@@ -35,6 +40,7 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 VALID_STATUSES = {"ok", "error", "timeout"}
 MAX_BODY_BYTES = 1_000_000
+MAX_SAVINGS_ENTRIES = 500
 
 
 class ApiError(Exception):
@@ -159,6 +165,28 @@ class AppState:
     def submit_span(self, payload: dict) -> dict:
         required = ("span_id", "trace_id", "service", "operation",
                     "start_ms", "duration_ms", "status")
+
+        # prerequisites is optional: absent means "no declaration supplied".
+        # An empty list is an explicit declaration of an independent start.
+        declaration_present = "prerequisites" in payload
+        declaration: list[str] | None = None
+        if declaration_present:
+            declaration = self._validate_prerequisites(payload["prerequisites"])
+
+        # A declaration may also be (re)submitted on its own for a span that
+        # already arrived, e.g. to repair a missing declaration after the
+        # fact.  This touches only the declaration table and never rewrites
+        # sampled measurement rows or export records.
+        if (declaration_present
+                and set(payload) <= {"span_id", "prerequisites"}):
+            span_id_probe = str(payload.get("span_id") or "").strip()
+            if not span_id_probe:
+                raise ApiError(400, "缺少 span_id")
+            with self.storage.lock:
+                return self._apply_declaration_only(
+                    span_id_probe, declaration
+                )
+
         for key in required:
             if payload.get(key) is None:
                 raise ApiError(400, f"缺少字段 {key}")
@@ -198,12 +226,196 @@ class AppState:
                     "span 时间戳已超过收集窗口+宽限期，该窗口已不可接收新 span",
                 )
             late = span["start_ms"] >= collect_end or now >= collect_end
-            inserted = self.storage.insert_span(span, w["id"], now, late)
+            outcome = self.storage.insert_span(
+                span, w["id"], now, late,
+                declaration=declaration,
+                declaration_present=declaration_present,
+            )
             snap = self._snapshot_locked(self.storage.get_window(w["id"]))
-            snap["span_accepted"] = inserted
-            if not inserted:
+            snap["span_accepted"] = outcome["inserted"]
+            snap["declaration_saved"] = outcome["declaration_saved"]
+            snap["declaration_changed"] = outcome["declaration_changed"]
+            if not outcome["inserted"]:
                 snap["duplicate"] = True
+                if outcome["measurement_mismatch"]:
+                    snap["measurement_mismatch"] = True
+                    snap["mismatch_warning"] = (
+                        "该 span_id 的测量字段与首次收到的副本不一致；"
+                        "测量数据不可改写，已忽略本次测量值"
+                        + ("，仅保存前置说明" if outcome["declaration_saved"]
+                           else "")
+                    )
             return snap
+
+    @staticmethod
+    def _validate_prerequisites(raw: Any) -> list[str]:
+        if not isinstance(raw, list):
+            raise ApiError(400, "prerequisites 必须是 span_id 字符串数组")
+        cleaned: list[str] = []
+        for value in raw:
+            if not isinstance(value, str) or not value.strip():
+                raise ApiError(400, "prerequisites 中每一项必须是非空 span_id")
+            value = value.strip()
+            if len(value) > 200:
+                raise ApiError(400, "prerequisites 中的 span_id 过长")
+            if value not in cleaned:
+                cleaned.append(value)
+        return cleaned
+
+    def _apply_declaration_only(self, span_id: str,
+                                prerequisites: list[str]) -> dict:
+        """Attach/repair a prerequisite declaration without a new measurement.
+
+        The payload must contain only span_id + prerequisites (checked by the
+        caller), so sampled data and export records stay exactly as they were.
+        Only the declaration table is touched.
+        """
+        trace_id = self.storage.trace_of_span(span_id)
+        if trace_id is None:
+            raise ApiError(
+                404,
+                f"span {span_id} 尚未收到，不能只补前置说明；"
+                "请携带完整测量字段重新上报",
+            )
+        outcome = self.storage.save_declaration(
+            span_id, prerequisites, self.now_ms()
+        )
+        return {
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "declaration_saved": True,
+            "declaration_changed": outcome,
+            "catalogue": self._estimate_snapshot_locked(trace_id),
+        }
+
+    # ------------------------------------------------------------ estimation
+    def estimate_trace(self, trace_id: str) -> dict:
+        """Span catalogue for one trace, used to pre-fill the estimate form."""
+        with self.storage.lock:
+            return self._estimate_snapshot_locked(trace_id)
+
+    def _estimate_snapshot_locked(self, trace_id: str) -> dict:
+        """Span catalogue for the estimate form: services, spans, declarations.
+
+        This is intentionally independent of tail-sampling decisions: spans
+        dropped by the sampler are still listed because they were received.
+        """
+        rows = self.storage.get_spans_for_trace(trace_id)
+        spans, duplicates = estimate_mod.aggregate_spans(rows)
+        if not spans:
+            raise ApiError(404, f"trace {trace_id} 尚未收到任何 span")
+        snapshot = estimate_mod.snapshot_meta(
+            trace_id, spans, duplicates, self.now_ms()
+        )
+        return {
+            "trace_id": trace_id,
+            "snapshot": snapshot,
+            "services": sorted({s["service"] for s in spans}),
+            "spans": [
+                {
+                    "span_id": s["span_id"],
+                    "service": s["service"],
+                    "operation": s["operation"],
+                    "start_ms": s["start_ms"],
+                    "duration_ms": s["duration_ms"],
+                    "status": s["status"],
+                    "prerequisites": s["prerequisites"],
+                    "prerequisite_error": s["prerequisite_error"],
+                    "window_ids": s.get("window_ids", []),
+                }
+                for s in sorted(spans, key=lambda x: (x["start_ms"], x["span_id"]))
+            ],
+        }
+
+    def trace_catalogue(self) -> dict:
+        with self.storage.lock:
+            grouped: dict[str, list] = {}
+            for row in self.storage.get_all_spans():
+                grouped.setdefault(row["trace_id"], []).append(row)
+            out = []
+            for trace_id in sorted(grouped):
+                spans, duplicates = estimate_mod.aggregate_spans(grouped[trace_id])
+                out.append({
+                    "trace_id": trace_id,
+                    "span_count": len(spans),
+                    "window_ids": sorted({
+                        wid for s in spans for wid in s.get("window_ids", [])
+                    }),
+                    "services": sorted({s["service"] for s in spans}),
+                    "duplicate_span_ids": sorted(
+                        {d["span_id"] for d in duplicates}
+                    ),
+                })
+            return {"traces": out}
+
+    def estimate(self, payload: dict) -> dict:
+        trace_id = str(payload.get("trace_id") or "").strip()
+        if not trace_id:
+            raise ApiError(400, "缺少 trace_id")
+        service = str(payload.get("service") or "").strip()
+        if not service:
+            raise ApiError(400, "缺少 service")
+        raw_savings = payload.get("savings")
+        if not isinstance(raw_savings, dict) or not raw_savings:
+            raise ApiError(400, "savings 必须是非空的 {span_id: 毫秒数} 对象")
+        if len(raw_savings) > MAX_SAVINGS_ENTRIES:
+            raise ApiError(400, "savings 条目过多")
+        tolerance = payload.get("tolerance_ms", 0)
+        if isinstance(tolerance, bool) or not isinstance(tolerance, int) \
+                or tolerance < 0:
+            raise ApiError(400, "tolerance_ms 必须是非负整数")
+        savings: dict[str, int] = {}
+        for span_id, value in raw_savings.items():
+            if not isinstance(span_id, str) or not span_id.strip():
+                raise ApiError(400, "savings 的键必须是 span_id")
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ApiError(400, "每个阶段可省的毫秒数必须是非负整数")
+            savings[span_id.strip()] = value
+
+        with self.storage.lock:
+            rows = self.storage.get_spans_for_trace(trace_id)
+            spans, duplicates = estimate_mod.aggregate_spans(rows)
+            if not spans:
+                raise ApiError(404, f"trace {trace_id} 尚未收到任何 span")
+            spans_by_id = {s["span_id"]: s for s in spans}
+            for span_id in savings:
+                span = spans_by_id.get(span_id)
+                if span is None:
+                    raise ApiError(
+                        404,
+                        f"span {span_id} 未在该 trace 的任何窗口被收到，"
+                        "无法按它试算节省时间；补传后可重查",
+                    )
+                if span["service"] != service:
+                    raise ApiError(
+                        400,
+                        f"span {span_id} 属于服务 {span['service']}，"
+                        f"与所选服务 {service} 不符",
+                    )
+            known_elsewhere = {}
+            for span in spans:
+                for prerequisite in span["prerequisites"] or []:
+                    if prerequisite in spans_by_id:
+                        continue
+                    other = self.storage.trace_of_span(prerequisite)
+                    if other is not None and other != trace_id:
+                        known_elsewhere[prerequisite] = other
+            result = estimate_mod.estimate(
+                trace_id, service, savings, spans, duplicates,
+                known_elsewhere=known_elsewhere,
+                tolerance_ms=tolerance,
+                as_of_ms=self.now_ms(),
+            )
+            result["request"] = {
+                "trace_id": trace_id,
+                "service": service,
+                "savings": dict(sorted(savings.items())),
+                "tolerance_ms": tolerance,
+            }
+            result["available_services"] = sorted(
+                {s["service"] for s in spans}
+            )
+            return result
 
     # ------------------------------------------------------------ snapshots
     def _snapshot_locked(self, w) -> dict:
@@ -360,6 +572,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "请求体必须是 JSON 对象")
         return data
 
+    def _query_one(self, key: str) -> str:
+        values = parse_qs(urlparse(self.path).query).get(key) or []
+        value = str(values[0]).strip() if values else ""
+        if not value:
+            raise ApiError(400, f"缺少查询参数 {key}")
+        return value
+
     def _send_static(self, rel: str) -> None:
         # Prevent path traversal: resolve inside STATIC_DIR.
         safe = os.path.normpath(os.path.join(STATIC_DIR, rel))
@@ -396,6 +615,11 @@ class Handler(BaseHTTPRequestHandler):
                                       "startup_count": self.state.startup_count})
             elif path == "/api/window/current":
                 self._send_json(200, self.state.current_snapshot())
+            elif path == "/api/traces":
+                self._send_json(200, self.state.trace_catalogue())
+            elif path == "/api/traces/estimate":
+                self._send_json(200, self.state.estimate_trace(
+                    self._query_one("trace_id")))
             elif path == "/api/windows":
                 self._send_json(200, self.state.history())
             elif path.startswith("/api/windows/"):
@@ -426,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
                 snap = self.state.submit_span(payload)
                 self._send_json(200 if snap.get("span_accepted", True) else 200,
                                 snap)
+            elif path == "/api/estimates":
+                self._send_json(200, self.state.estimate(payload))
             elif path.startswith("/api/demo/"):
                 from .demo import run_demo
                 name = path[len("/api/demo/"):]

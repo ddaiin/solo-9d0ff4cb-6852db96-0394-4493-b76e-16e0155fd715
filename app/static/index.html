@@ -26,6 +26,7 @@
       <button data-demo="late-error">宽限期迟到错误</button>
       <button data-demo="quota-exhausted">配额耗尽</button>
       <button data-demo="multi-service">跨服务配额联动</button>
+      <button data-demo="speedup-parallel">并行汇合提速试算</button>
       <button id="btn-restart" class="secondary">模拟进程重启（从 SQLite 恢复）</button>
       <button id="btn-reset" class="danger">清空全部数据</button>
     </div>
@@ -77,10 +78,14 @@
           <option value="timeout">timeout</option>
         </select>
       </label>
+      <label class="span2">前置 span_id 列表（逗号分隔；留空=未声明，<code>[]</code>=独立启动）
+        <input type="text" id="prerequisites" placeholder="例如 span-001, span-002">
+      </label>
     </div>
     <div class="actions">
       <button id="btn-submit-span">提交 span</button>
-      <span class="hint">是否迟到由服务端按时间戳与到达时刻判定：时间戳落在收集窗口结束之后、宽限期结束之前的 span 会被标记为“迟到”，仍可翻转未导出的决策。</span>
+      <button id="btn-submit-declaration" class="secondary">只补前置说明</button>
+      <span class="hint">是否迟到由服务端按时间戳与到达时刻判定：时间戳落在收集窗口结束之后、宽限期结束之前的 span 会被标记为“迟到”，仍可翻转未导出的决策。前置说明留空与空列表语义不同：留空会被视为“说明缺失”，估算时暂停并提示。</span>
     </div>
   </section>
 
@@ -108,9 +113,42 @@
     <div id="export-panel"><p class="hint">窗口关闭后展示。</p></div>
   </section>
 
+  <!-- ===================== 提速试算 ===================== -->
+  <section class="card">
+    <h2>提速试算：一次慢任务能提前多久结束</h2>
+    <p class="hint">
+      选择一条 trace（跨全部窗口已接收的 span，包含被尾部采样丢弃的部分），
+      填服务名与该服务每个阶段可省的毫秒数。目标阶段耗时最低减到 0；
+      独立阶段保留实测启动时刻；依赖阶段保留“前置全部结束到实际启动”的间隔。
+      试算只读已落库快照，试算期间仍可继续上报 span。
+    </p>
+    <div class="grid">
+      <label>trace_id
+        <select id="est_trace_id"></select>
+      </label>
+      <label>服务名
+        <select id="est_service"></select>
+      </label>
+      <label>时序冲突容差 (ms)
+        <input type="number" id="est_tolerance" value="0" min="0" step="1">
+      </label>
+      <label class="check">
+        <input type="checkbox" id="est_refresh" checked>
+        上报/补传后自动重查
+      </label>
+    </div>
+    <div class="actions">
+      <button id="btn-est-load" class="secondary">载入该 trace 的阶段</button>
+      <button id="btn-estimate">开始试算</button>
+      <span class="hint" id="est-snapshot-hint"></span>
+    </div>
+    <div id="est-savings" class="savings"></div>
+    <div id="est-result"><p class="hint">选择 trace 与服务后载入阶段，再开始试算。</p></div>
+  </section>
+
   <!-- ===================== 历史窗口 ===================== -->
   <section class="card">
-    <h2>⑧ 历史窗口</h2>
+    <h2>历史窗口</h2>
     <div id="history-panel"><p class="hint">加载中…</p></div>
   </section>
 </main>

@@ -128,6 +128,67 @@ print("== history ==")
 st, hist = call("GET", "/api/windows")
 check("history lists window", any(x["id"] == wid for x in hist["windows"]))
 
+print("== speed-up estimate (new window, parallel join) ==")
+st, w2 = call("POST", "/api/windows", {
+    "collect_ms": 20000, "grace_ms": 2000, "slow_ms": 500,
+    "default_quota": 5, "quotas": {}})
+check("second window created", st == 201, str(st))
+b2 = w2["window"]["start_ms"]
+for body in [
+    dict(span_id="E-a", trace_id="T-est", service="gateway", operation="auth",
+         start_ms=b2, duration_ms=200, status="ok", prerequisites=[]),
+    dict(span_id="E-b", trace_id="T-est", service="gateway", operation="profile",
+         start_ms=b2 + 40, duration_ms=200, status="ok", prerequisites=[]),
+    dict(span_id="E-c", trace_id="T-est", service="orders", operation="create",
+         start_ms=b2 + 240, duration_ms=400, status="ok",
+         prerequisites=["E-a", "E-b"]),
+]:
+    st, _ = call("POST", "/api/spans", body)
+    check(f"span {body['span_id']} accepted", st == 200, str(st))
+
+st, est = call("POST", "/api/estimates", {
+    "trace_id": "T-est", "service": "orders", "savings": {"E-c": 300}})
+check("estimate ok", st == 200 and est["status"] == "estimated", str(est)[:200])
+check("makespan before 640", est["before"]["makespan_ms"] == 640,
+      str(est["before"]["makespan_ms"]))
+check("makespan after 340", est["after"]["makespan_ms"] == 340,
+      str(est["after"]["makespan_ms"]))
+check("improvement 300", est["improvement_ms"] == 300)
+check("before chain ends at E-c", est["before"]["critical_chain"][-1] == "E-c",
+      str(est["before"]["critical_chain"]))
+check("after chain present", bool(est["after"]["critical_chain"]))
+check("same snapshot fingerprint",
+      est["before"]["snapshot_fingerprint"] == est["after"]["snapshot_fingerprint"])
+e_after = next(s for s in est["after"]["spans"] if s["span_id"] == "E-c")
+check("dependent gap preserved (join starts when last prereq ends)",
+      e_after["gap_ms"] == 0, str(e_after["gap_ms"]))
+e_b = next(s for s in est["after"]["spans"] if s["span_id"] == "E-b")
+check("independent start preserved", e_b["start_ms"] == b2 + 40)
+
+print("== estimate pauses when a declaration is missing ==")
+st, _ = call("POST", "/api/spans", dict(
+    span_id="E-x", trace_id="T-est", service="search", operation="q",
+    start_ms=b2 + 900, duration_ms=10, status="ok"))
+st, paused = call("POST", "/api/estimates", {
+    "trace_id": "T-est", "service": "orders", "savings": {"E-c": 10}})
+check("estimation paused", paused["status"] == "paused")
+codes = {e["code"] for e in paused["errors"]}
+check("missing declaration named", "missing_declaration" in codes, str(codes))
+check("offending span listed",
+      any("E-x" in e["span_ids"] for e in paused["errors"]
+          if e["code"] == "missing_declaration"))
+
+print("== declaration back-fill then re-query ==")
+st, fixed = call("POST", "/api/spans", {
+    "span_id": "E-x", "prerequisites": []})
+check("declaration-only back-fill 200", st == 200, str(st))
+st, est2 = call("POST", "/api/estimates", {
+    "trace_id": "T-est", "service": "orders", "savings": {"E-c": 10}})
+check("estimate works after back-fill", est2["status"] == "estimated",
+      str(est2)[:200])
+st, cat = call("GET", "/api/traces/estimate?trace_id=T-est")
+check("catalogue lists services", "orders" in cat["services"], str(cat)[:200])
+
 print("== simulate restart (reload from SQLite) ==")
 st, r = call("POST", "/api/simulate-restart", {})
 check("restart endpoint ok", st == 200 and r["startup_count"] == 2, str(r))

@@ -157,9 +157,42 @@ def demo_multi_service(state) -> dict:
             "message": "T-multi-A 经过 inventory（配额 0），整条链路丢弃，绝不只导出部分 span"}
 
 
+# --------------------------------------------------------------- scenario 5
+def demo_speedup_parallel(state) -> dict:
+    """Parallel stages join into one; record a candidate for the estimator.
+
+    gateway[0..200) ─┐
+    gateway[40..240) ─┴→ orders[240..640) → payment[690..810)
+    """
+    snap = state.create_window({
+        "collect_ms": 6000, "grace_ms": 2000, "slow_ms": 500,
+        "default_quota": 5, "quotas": {},
+    })
+    wid, base = snap["window"]["id"], snap["window"]["start_ms"]
+    _post(state, dict(span_id="sp-a", trace_id="T-speedup", service="gateway",
+                      operation="auth", start_ms=base + 0, duration_ms=200,
+                      status="ok", prerequisites=[]))
+    _post(state, dict(span_id="sp-b", trace_id="T-speedup", service="gateway",
+                      operation="profile", start_ms=base + 40, duration_ms=200,
+                      status="ok", prerequisites=[]))
+    _post(state, dict(span_id="sp-c", trace_id="T-speedup", service="orders",
+                      operation="create", start_ms=base + 240, duration_ms=400,
+                      status="ok", prerequisites=["sp-a", "sp-b"]))
+    _post(state, dict(span_id="sp-d", trace_id="T-speedup", service="payment",
+                      operation="charge", start_ms=base + 690, duration_ms=120,
+                      status="ok", prerequisites=["sp-c"]))
+    return {"ok": True, "window_id": wid, "trace_id": "T-speedup",
+            "message": (
+                "已装载并行汇合链路 T-speedup：两个 gateway 阶段并行后汇入 "
+                "orders，再到 payment。到“提速试算”选 T-speedup / orders / "
+                "sp-c 填 300ms，观察完工时刻与两条依赖链"
+            )}
+
+
 SCENARIOS = {
     "out-of-order": demo_out_of_order,
     "late-error": demo_late_error,
     "quota-exhausted": demo_quota,
     "multi-service": demo_multi_service,
+    "speedup-parallel": demo_speedup_parallel,
 }

@@ -236,6 +236,25 @@ def tentative_evaluation(
 
 def trace_payload(trace: Trace, slow_ms: int, decision: dict[str, Any]) -> dict[str, Any]:
     """Serialize one trace plus its spans for the API / UI."""
+    from .estimate import decode_prerequisites
+
+    spans = []
+    for s in sorted(trace.spans, key=lambda x: (x["start_ms"], x["id"])):
+        prerequisites, declaration_error = decode_prerequisites(
+            s.get("prerequisites")
+        )
+        spans.append({
+            "span_id": s["span_id"],
+            "service": s["service"],
+            "operation": s["operation"],
+            "start_ms": s["start_ms"],
+            "duration_ms": s["duration_ms"],
+            "status": s["status"],
+            "received_ms": s["received_ms"],
+            "late": bool(s.get("late")),
+            "prerequisites": prerequisites,
+            "prerequisite_error": declaration_error,
+        })
     return {
         "trace_id": trace.trace_id,
         "services": trace.services,
@@ -252,17 +271,5 @@ def trace_payload(trace: Trace, slow_ms: int, decision: dict[str, Any]) -> dict[
         "decision": decision["decision"],
         "reason": decision["reason"],
         "blocked_service": decision.get("blocked_service"),
-        "spans": [
-            {
-                "span_id": s["span_id"],
-                "service": s["service"],
-                "operation": s["operation"],
-                "start_ms": s["start_ms"],
-                "duration_ms": s["duration_ms"],
-                "status": s["status"],
-                "received_ms": s["received_ms"],
-                "late": bool(s.get("late")),
-            }
-            for s in sorted(trace.spans, key=lambda x: (x["start_ms"], x["id"]))
-        ],
+        "spans": spans,
     }

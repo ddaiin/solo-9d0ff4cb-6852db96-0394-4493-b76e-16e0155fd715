@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS exports (
     FOREIGN KEY (window_id) REFERENCES windows (id)
 );
 
+-- Optional prerequisite declaration per span. Kept separate from the span
+-- measurement row so that back-filling a declaration (re-reporting the same
+-- span_id) never rewrites the sampled data or export records.
+CREATE TABLE IF NOT EXISTS span_declarations (
+    span_id       TEXT PRIMARY KEY,
+    prerequisites TEXT NOT NULL,       -- JSON array of span_id strings
+    updated_ms    INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -170,35 +179,151 @@ class Storage:
 
     # ----------------------------------------------------------------- spans
     def insert_span(self, span: dict[str, Any], window_id: int, now_ms: int,
-                    late: bool) -> bool:
-        """Insert a span. Returns False if span_id already exists (idempotent)."""
+                    late: bool, declaration: Optional[list[str]] = None,
+                    declaration_present: bool = False) -> dict[str, Any]:
+        """Insert a span measurement and optionally its prerequisite declaration.
+
+        Returns ``{"inserted": bool, "declaration_saved": bool,
+        "declaration_changed": bool}``.  Measurements are insert-only
+        (duplicate span_id is idempotent); declarations may be back-filled or
+        corrected by re-reporting the same span_id, without touching sampled
+        span rows or export records.
+        """
         with self._lock:
             exists = self._conn.execute(
-                "SELECT 1 FROM spans WHERE span_id=?", (span["span_id"],)
+                "SELECT * FROM spans WHERE span_id=?", (span["span_id"],)
             ).fetchone()
-            if exists:
-                return False
-            self._conn.execute(
-                "INSERT INTO spans(span_id, trace_id, service, operation, "
-                "start_ms, duration_ms, status, received_ms, late, window_id) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (
-                    span["span_id"], span["trace_id"], span["service"],
-                    span["operation"], span["start_ms"], span["duration_ms"],
-                    span["status"], now_ms, 1 if late else 0, window_id,
-                ),
-            )
+            inserted = False
+            measurement_mismatch = False
+            if not exists:
+                self._conn.execute(
+                    "INSERT INTO spans(span_id, trace_id, service, operation, "
+                    "start_ms, duration_ms, status, received_ms, late, window_id) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        span["span_id"], span["trace_id"], span["service"],
+                        span["operation"], span["start_ms"], span["duration_ms"],
+                        span["status"], now_ms, 1 if late else 0, window_id,
+                    ),
+                )
+                inserted = True
+            else:
+                # Measurements are immutable. A re-report that also carries a
+                # corrected declaration is accepted for the declaration only,
+                # and any conflicting measurement is reported back, never
+                # silently merged.
+                measurement_mismatch = any(
+                    exists[field] != span[field]
+                    for field in ("trace_id", "service", "operation",
+                                  "start_ms", "duration_ms", "status")
+                )
+
+            saved = changed = False
+            if declaration_present:
+                payload = json.dumps(declaration or [], ensure_ascii=False)
+                row = self._conn.execute(
+                    "SELECT prerequisites FROM span_declarations WHERE span_id=?",
+                    (span["span_id"],),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        "INSERT INTO span_declarations(span_id, prerequisites, "
+                        "updated_ms) VALUES(?,?,?)",
+                        (span["span_id"], payload, now_ms),
+                    )
+                    saved = True
+                elif row["prerequisites"] != payload:
+                    self._conn.execute(
+                        "UPDATE span_declarations SET prerequisites=?, updated_ms=? "
+                        "WHERE span_id=?",
+                        (payload, now_ms, span["span_id"]),
+                    )
+                    saved = True
+                    changed = True
+                else:
+                    saved = True  # idempotent repeat of the same declaration
             self._conn.commit()
-            return True
+            return {
+                "inserted": inserted,
+                "declaration_saved": saved,
+                "declaration_changed": changed,
+                "measurement_mismatch": measurement_mismatch,
+            }
 
     def get_spans(self, window_id: int) -> list[sqlite3.Row]:
         with self._lock:
             return list(
                 self._conn.execute(
-                    "SELECT * FROM spans WHERE window_id=? ORDER BY start_ms, id",
+                    "SELECT s.*, d.prerequisites AS prerequisites "
+                    "FROM spans s "
+                    "LEFT JOIN span_declarations d ON d.span_id = s.span_id "
+                    "WHERE s.window_id=? ORDER BY s.start_ms, s.id",
                     (window_id,),
                 ).fetchall()
             )
+
+    def get_spans_for_trace(self, trace_id: str) -> list[sqlite3.Row]:
+        """All received copies of one trace, across every window (incl. drops)."""
+        with self._lock:
+            return list(
+                self._conn.execute(
+                    "SELECT s.*, d.prerequisites AS prerequisites "
+                    "FROM spans s "
+                    "LEFT JOIN span_declarations d ON d.span_id = s.span_id "
+                    "WHERE s.trace_id=? ORDER BY s.window_id, s.id",
+                    (trace_id,),
+                ).fetchall()
+            )
+
+    def get_trace_ids(self) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT trace_id FROM spans ORDER BY trace_id"
+            ).fetchall()
+            return [r["trace_id"] for r in rows]
+
+    def get_all_spans(self) -> list[sqlite3.Row]:
+        """Every received span row, for the estimator's trace catalogue."""
+        with self._lock:
+            return list(
+                self._conn.execute(
+                    "SELECT s.*, d.prerequisites AS prerequisites "
+                    "FROM spans s "
+                    "LEFT JOIN span_declarations d ON d.span_id = s.span_id "
+                    "ORDER BY s.trace_id, s.window_id, s.id"
+                ).fetchall()
+            )
+
+    def trace_of_span(self, span_id: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT trace_id FROM spans WHERE span_id=? LIMIT 1",
+                (span_id,),
+            ).fetchone()
+            return row["trace_id"] if row else None
+
+    def save_declaration(self, span_id: str, prerequisites: list[str],
+                         now_ms: int) -> bool:
+        """Insert/update only the prerequisite declaration of a known span.
+
+        Returns True when the stored value changed.  Sampled spans and export
+        records are never touched.  The caller must verify the span exists.
+        """
+        payload = json.dumps(prerequisites, ensure_ascii=False)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT prerequisites FROM span_declarations WHERE span_id=?",
+                (span_id,),
+            ).fetchone()
+            changed = row is None or row["prerequisites"] != payload
+            self._conn.execute(
+                "INSERT INTO span_declarations(span_id, prerequisites, updated_ms) "
+                "VALUES(?,?,?) ON CONFLICT(span_id) DO UPDATE SET "
+                "prerequisites=excluded.prerequisites, updated_ms=excluded.updated_ms",
+                (span_id, payload, now_ms),
+            )
+            self._conn.commit()
+            return changed
 
     def count_window_spans(self, window_id: int) -> int:
         with self._lock:
@@ -237,7 +362,8 @@ class Storage:
     # ----------------------------------------------------------------- reset
     def reset(self) -> None:
         with self._lock:
-            for table in ("exports", "spans", "quotas", "windows", "meta"):
+            for table in ("exports", "spans", "span_declarations", "quotas",
+                          "windows", "meta"):
                 self._conn.execute(f"DELETE FROM {table}")
             self._conn.commit()
 
@@ -249,7 +375,8 @@ class Storage:
         """Debug helper: dump the whole database as JSON."""
         with self._lock:
             payload: dict[str, Any] = {}
-            for table in ("windows", "quotas", "spans", "exports", "meta"):
+            for table in ("windows", "quotas", "spans", "span_declarations",
+                          "exports", "meta"):
                 rows = self._conn.execute(f"SELECT * FROM {table}").fetchall()
                 payload[table] = [dict(r) for r in rows]
             return json.dumps(payload, ensure_ascii=False, indent=2)
